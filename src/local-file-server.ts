@@ -76,7 +76,7 @@ export class LocalFileServer {
 
   private ensureStarted(): Promise<number> {
     if (this.port !== null) return Promise.resolve(this.port);
-    if (this.startPromise) return this.startPromise;
+    if (this.startPromise !== null) return this.startPromise;
 
     this.startPromise = new Promise<number>((resolve, reject) => {
       const server = http.createServer((request, response) => {
@@ -227,8 +227,10 @@ export class LocalFileServer {
         if (!stream.destroyed) stream.destroy();
       });
       stream.pipe(response);
-    } catch (error: any) {
-      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+    } catch (error: unknown) {
+      const errRecord = typeof error === "object" && error !== null ? (error as Record<string, unknown>) : null;
+      const errCode = typeof errRecord?.code === "string" ? errRecord.code : "";
+      if (errCode === "ENOENT" || errCode === "ENOTDIR") {
         this.sendNotFound(response);
         return;
       }
@@ -238,7 +240,7 @@ export class LocalFileServer {
         response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
         response.end("Unable to read local file");
       } else if (!response.destroyed) {
-        response.destroy(error);
+        response.destroy(error instanceof Error ? error : new Error(typeof error === "string" ? error : "Unknown error"));
       }
     }
   }

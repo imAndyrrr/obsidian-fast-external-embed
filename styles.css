@@ -2,16 +2,16 @@
 
 .fast-external-embed-container,
 .file-embed.fast-external-embed-container {
-  display: block !important;
-  width: 100% !important;
-  max-width: 100% !important;
-  box-sizing: border-box !important;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   position: relative;
   margin: 1em 0;
   border: 1px solid var(--background-modifier-border);
   border-radius: 8px;
   overflow: hidden;
-  color: var(--text-normal) !important;
+  color: var(--text-normal);
   background-color: var(--background-secondary);
   transition: border-color 0.2s ease;
 }
@@ -20,9 +20,9 @@
 .image-embed.fast-external-embed-host,
 .image-wrapper.fast-external-embed-host {
   display: block;
-  width: 100% !important;
-  max-width: 100% !important;
-  position: relative !important;
+  width: 100%;
+  max-width: 100%;
+  position: relative;
   margin: 0;
   border: none;
   border-radius: 0;
@@ -33,8 +33,8 @@
 
 /* 确保 Obsidian 原生 .embed-actions 悬浮操作栏（编辑这个区块、放大）位于顶层可见 */
 .image-embed.fast-external-embed-host .embed-actions {
-  z-index: 10 !important;
-  pointer-events: auto !important;
+  z-index: 10;
+  pointer-events: auto;
 }
 
 /* 嵌入网页 iframe 默认撑满容器宽度 */
@@ -42,19 +42,21 @@
   display: block;
   border: none;
   border-radius: 0;
-  width: 100% !important;
+  width: 100%;
 }
 
 /* [[C:/...]] 等仓库外本地文件链接 */
-.fast-external-file-link {
-  color: var(--link-color) !important;
+a.fast-external-file-link,
+span.fast-external-file-link {
+  color: var(--link-color);
   cursor: pointer;
   text-decoration: var(--link-decoration);
   text-decoration-color: var(--link-decoration-color);
 }
 
-.fast-external-file-link:hover {
-  color: var(--link-color-hover) !important;
+a.fast-external-file-link:hover,
+span.fast-external-file-link:hover {
+  color: var(--link-color-hover);
   text-decoration: var(--link-decoration-hover);
 }
 

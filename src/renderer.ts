@@ -2,6 +2,15 @@ import { loadPdfJs, Notice, setIcon } from "obsidian";
 import * as path from "path";
 import * as fs from "fs";
 import { LocalFileServer } from "./local-file-server";
+import type {
+  FastExternalEmbedSettings,
+  ExtendedWindow,
+  ElectronRemoteModule,
+  PdfJsLib,
+  PdfDocumentProxy,
+  PdfLoadingTask,
+  PdfRenderTask,
+} from "./types";
 
 export interface ParsedEmbedTarget {
   isExternal: boolean;
@@ -26,10 +35,16 @@ export class EmbedRenderer {
   private localFileServer = new LocalFileServer();
   private pdfPreviewSessions = new Set<{ destroy: () => void }>();
 
+  private getSetting: (key: keyof FastExternalEmbedSettings) => FastExternalEmbedSettings[keyof FastExternalEmbedSettings];
+  private onEditCallback: ((container: HTMLElement) => void) | null;
+
   constructor(
-    private getSetting: (key: string) => any,
-    private onEditSource?: (container: HTMLElement) => void
-  ) {}
+    getSetting: (key: keyof FastExternalEmbedSettings) => FastExternalEmbedSettings[keyof FastExternalEmbedSettings],
+    onEditSource?: (container: HTMLElement) => void
+  ) {
+    this.getSetting = getSetting;
+    this.onEditCallback = onEditSource || null;
+  }
 
   /**
    * 解析嵌入目标文本
@@ -51,7 +66,7 @@ export class EmbedRenderer {
 
     const isHttp = /^https?:\/\//i.test(str);
     const isFileProtocol = /^file:\/\/\/?/i.test(str);
-    const isWinAbsolute = /^[a-zA-Z]:[\\\/]/.test(str);
+    const isWinAbsolute = /^[a-zA-Z]:[/\\]/.test(str);
     const isUnixAbsolute = str.startsWith("/") && !str.startsWith("//");
 
     if (!isHttp && !isFileProtocol && !isWinAbsolute && !isUnixAbsolute) {
@@ -65,9 +80,9 @@ export class EmbedRenderer {
     const params: Record<string, string> = {};
 
     // 优先匹配标准参数 hash：如 .pdf#page=2 或末尾的 #page=... / #height=...
-    const hashParamMatch = str.match(/#([a-zA-Z0-9_\-]+=[^#]*)$/);
-    if (hashParamMatch) {
-      const idx = hashParamMatch.index!;
+    const hashParamMatch = str.match(/#([a-zA-Z0-9_-]+=[^#]*)$/);
+    if (hashParamMatch && typeof hashParamMatch.index === "number") {
+      const idx = hashParamMatch.index;
       cleanTarget = str.substring(0, idx);
       hash = str.substring(idx + 1);
       const parts = hash.split("&");
@@ -104,7 +119,7 @@ export class EmbedRenderer {
 
     try {
       cleanTarget = decodeURIComponent(cleanTarget);
-    } catch (_) {
+    } catch {
       // ignore decode error
     }
 
@@ -159,13 +174,16 @@ export class EmbedRenderer {
     container.empty();
     container.addClass("fast-external-embed-container");
 
-    const showHeader = this.getSetting("showHeader") ?? true;
+    const showHeaderVal = this.getSetting("showHeader");
+    const showHeader = typeof showHeaderVal === "boolean" ? showHeaderVal : true;
+    const pdfSetting = this.getSetting("pdfDefaultHeight");
+    const iframeSetting = this.getSetting("iframeDefaultHeight");
     const defaultHeight = parsed.extension === ".pdf"
-      ? (this.getSetting("pdfDefaultHeight") || "75vh")
-      : (this.getSetting("iframeDefaultHeight") || "500px");
+      ? (typeof pdfSetting === "string" && pdfSetting ? pdfSetting : "75vh")
+      : (typeof iframeSetting === "string" && iframeSetting ? iframeSetting : "500px");
 
-    const customHeight = parsed.dimensions?.height || parsed.params.height || defaultHeight;
-    const customWidth = parsed.dimensions?.width || parsed.params.width || "100%";
+    const customHeight: string = parsed.dimensions?.height || parsed.params.height || defaultHeight;
+    const customWidth: string = parsed.dimensions?.width || parsed.params.width || "100%";
 
     // 创建顶部信息栏（可开关）
     if (showHeader) {
@@ -209,8 +227,10 @@ export class EmbedRenderer {
         });
         reloadBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          const iframe = container.querySelector("iframe");
-          if (iframe) iframe.src = iframe.src;
+          const iframeEl = container.querySelector("iframe");
+          if (targetUrl.length > 0) {
+            iframeEl?.setAttribute("src", targetUrl);
+          }
         });
 
         const browserBtn = actions.createEl("button", {
@@ -222,7 +242,8 @@ export class EmbedRenderer {
           window.open(parsed.cleanTarget, "_blank");
         });
 
-        if (this.onEditSource) {
+        if (this.onEditCallback !== null) {
+          const onEdit: (container: HTMLElement) => void = this.onEditCallback;
           const editBtn = actions.createEl("button", {
             cls: "fast-external-embed-btn",
             text: "编辑源码",
@@ -230,17 +251,19 @@ export class EmbedRenderer {
           editBtn.setAttribute("title", "在实时预览中修改此区块/链接");
           editBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            this.onEditSource!(container);
+            onEdit(container);
           });
         }
       }
     }
 
+    let targetUrl = "";
     const body = container.createEl("div", { cls: "fast-external-embed-body" });
 
     try {
-      const playableUrl = await this.resolvePlayableUrl(parsed);
-      const fullUrl = parsed.hash ? `${playableUrl}#${parsed.hash}` : playableUrl;
+      const rawPlayableUrl: string = await this.resolvePlayableUrl(parsed);
+      const rawHash: string = parsed.hash;
+      targetUrl = rawHash.length > 0 ? `${rawPlayableUrl}#${rawHash}` : rawPlayableUrl;
 
       if (parsed.extension === ".pdf") {
         const pdfHost = body.createDiv({ cls: "fast-external-pdf-host" });
@@ -249,11 +272,11 @@ export class EmbedRenderer {
 
         // 使用 PDF.js 构建可滚动的按页阅读器。每一页在接近可见区域时才读取
         // 所需的文件区段并渲染，不再等待 Chromium 完整下载整个 PDF。
-        void this.showProgressivePdfViewer(parsed, playableUrl, pdfHost);
+        void this.showProgressivePdfViewer(parsed, rawPlayableUrl, pdfHost);
       } else if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"].includes(parsed.extension)) {
         const img = body.createEl("img", {
           cls: "fast-external-embed-img",
-          attr: { src: fullUrl },
+          attr: { src: targetUrl },
           title: parsed.alt || "",
         });
         img.setAttribute("data-fast-embed-processed", "true");
@@ -261,20 +284,20 @@ export class EmbedRenderer {
       } else if ([".mp4", ".webm", ".mkv", ".mov"].includes(parsed.extension)) {
         const video = body.createEl("video", {
           cls: "fast-external-embed-media",
-          attr: { controls: "true", src: fullUrl },
+          attr: { controls: "true", src: targetUrl },
         });
         if (parsed.dimensions?.width) video.style.width = parsed.dimensions.width;
       } else if ([".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"].includes(parsed.extension)) {
         body.createEl("audio", {
           cls: "fast-external-embed-media",
-          attr: { controls: "true", src: fullUrl },
+          attr: { controls: "true", src: targetUrl },
         });
       } else if (parsed.isHttp) {
         // 普通外部网页直接作为响应式 iframe 嵌入
         const iframe = body.createEl("iframe", {
           cls: "fast-external-embed-iframe",
           attr: {
-            src: fullUrl,
+            src: targetUrl,
             frameborder: "0",
             allow: "autoplay; fullscreen; picture-in-picture",
             allowfullscreen: "true",
@@ -283,8 +306,8 @@ export class EmbedRenderer {
         });
         iframe.style.height = customHeight;
         // 让外层 image-embed/image-wrapper 容器也撑满可用宽度
-        const imgEmbed = container.closest(".image-embed") as HTMLElement | null;
-        const imgWrapper = container.closest(".image-wrapper") as HTMLElement | null;
+        const imgEmbed = container.closest<HTMLElement>(".image-embed");
+        const imgWrapper = container.closest<HTMLElement>(".image-wrapper");
         if (imgEmbed) {
           imgEmbed.addClass("fast-external-embed-host");
         }
@@ -298,10 +321,11 @@ export class EmbedRenderer {
           text: `不支持直接嵌入此文件类型 (${parsed.extension})，请点击上方按钮用系统程序打开。`,
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : typeof err === "string" ? err : "未知错误";
       body.createEl("div", {
         cls: "fast-external-embed-error",
-        text: `无法加载外部资源: ${err.message || err}`,
+        text: `无法加载外部资源: ${errMsg}`,
       });
     }
   }
@@ -361,10 +385,12 @@ export class EmbedRenderer {
         }
       }
       if (oldestKey) {
-        const item = this.blobCache.get(oldestKey)!;
-        URL.revokeObjectURL(item.url);
-        this.currentCacheSize -= item.size;
-        this.blobCache.delete(oldestKey);
+        const item = this.blobCache.get(oldestKey);
+        if (item) {
+          URL.revokeObjectURL(item.url);
+          this.currentCacheSize -= item.size;
+          this.blobCache.delete(oldestKey);
+        }
       } else {
         break;
       }
@@ -389,22 +415,30 @@ export class EmbedRenderer {
 
   public openInSystemDefault(filePath: string) {
     try {
-      const electron = (window as any).require("electron");
-      electron.shell.openPath(filePath).then((err: string) => {
-        if (err) {
-          new Notice(`打开失败: ${err}`);
-        }
-      });
-    } catch (e) {
+      const extWindow = window as ExtendedWindow;
+      const electron = extWindow.require ? (extWindow.require("electron") as ElectronRemoteModule) : null;
+      if (electron?.shell?.openPath) {
+        electron.shell.openPath(filePath).then((err: string) => {
+          if (err) {
+            new Notice(`打开失败: ${err}`);
+          }
+        }).catch((err: unknown) => {
+          new Notice(`打开失败: ${err instanceof Error ? err.message : typeof err === "string" ? err : "未知错误"}`);
+        });
+      }
+    } catch {
       new Notice("系统操作不可用");
     }
   }
 
   public showInExplorer(filePath: string) {
     try {
-      const electron = (window as any).require("electron");
-      electron.shell.showItemInFolder(filePath);
-    } catch (e) {
+      const extWindow = window as ExtendedWindow;
+      const electron = extWindow.require ? (extWindow.require("electron") as ElectronRemoteModule) : null;
+      if (electron?.shell?.showItemInFolder) {
+        electron.shell.showItemInFolder(filePath);
+      }
+    } catch {
       new Notice("定位失败");
     }
   }
@@ -424,8 +458,8 @@ export class EmbedRenderer {
     host: HTMLElement
   ): Promise<void> {
     let destroyed = false;
-    let loadingTask: any = null;
-    let documentProxy: any = null;
+    let loadingTask: PdfLoadingTask | null = null;
+    let documentProxy: PdfDocumentProxy | null = null;
     let hostObserver: IntersectionObserver | null = null;
     let pageObserver: IntersectionObserver | null = null;
     let resizeObserver: ResizeObserver | null = null;
@@ -444,7 +478,7 @@ export class EmbedRenderer {
       surface: HTMLElement;
       status: HTMLElement;
       canvas: HTMLCanvasElement | null;
-      renderTask: any;
+      renderTask: PdfRenderTask | null;
       loading: Promise<void> | null;
       visible: boolean;
       lastVisibleAt: number;
@@ -506,8 +540,8 @@ export class EmbedRenderer {
 
     const cancelPage = (state: PageState) => {
       try {
-        state.renderTask?.cancel?.();
-      } catch (_) {
+        state.renderTask?.cancel();
+      } catch {
         // Ignore cancellation races.
       }
       state.renderTask = null;
@@ -550,7 +584,9 @@ export class EmbedRenderer {
         for (const state of pageStates.values()) {
           cancelPage(state);
         }
-        void loadingTask?.destroy?.();
+        if (loadingTask?.destroy) {
+          void loadingTask.destroy();
+        }
         documentProxy = null;
         this.pdfPreviewSessions.delete(session);
       },
@@ -648,19 +684,23 @@ export class EmbedRenderer {
     };
 
     const renderPage = (state: PageState): Promise<void> => {
+      const currentLoading = state.loading;
+      if (currentLoading !== null) {
+        return currentLoading;
+      }
       if (
         destroyed ||
-        !documentProxy ||
-        state.loading ||
+        documentProxy === null ||
         state.renderedZoom === zoom
       ) {
-        return state.loading || Promise.resolve();
+        return Promise.resolve();
       }
 
       state.loading = (async () => {
         clearPage(state);
         state.status.setText(`正在读取第 ${state.pageNumber} 页…`);
 
+        if (documentProxy === null) return;
         const page = await documentProxy.getPage(state.pageNumber);
         if (destroyed || !state.element.isConnected) return;
 
@@ -688,7 +728,6 @@ export class EmbedRenderer {
 
         state.canvas = canvas;
         state.renderTask = page.render({
-          canvas,
           canvasContext,
           viewport: renderViewport,
           background: "rgb(255,255,255)",
@@ -703,8 +742,10 @@ export class EmbedRenderer {
         page.cleanup?.();
         evictDistantPages();
       })()
-        .catch((error: any) => {
-          if (error?.name !== "RenderingCancelledException" && !destroyed) {
+        .catch((error: unknown) => {
+          const errRecord = typeof error === "object" && error !== null ? (error as Record<string, unknown>) : null;
+          const errName = typeof errRecord?.name === "string" ? errRecord.name : "";
+          if (errName !== "RenderingCancelledException" && !destroyed) {
             console.warn(
               `Fast External Embed could not render PDF page ${state.pageNumber}:`,
               error
@@ -742,7 +783,7 @@ export class EmbedRenderer {
       for (const state of pageStates.values()) {
         if (state.visible) void renderPage(state);
       }
-      requestAnimationFrame(() => goToPage(currentPage));
+      window.requestAnimationFrame(() => goToPage(currentPage));
     };
 
     previousButton.addEventListener("click", (event) => {
@@ -779,7 +820,7 @@ export class EmbedRenderer {
         return;
       }
 
-      const pdfjsLib = await loadPdfJs();
+      const pdfjsLib = (await loadPdfJs()) as unknown as PdfJsLib;
       if (destroyed || !host.isConnected) {
         session.destroy();
         return;
@@ -904,8 +945,9 @@ export class EmbedRenderer {
     } catch (error) {
       if (!destroyed) {
         console.error("Fast External Embed PDF viewer error:", error);
+        const msg = error instanceof Error ? error.message : String(error);
         loadingStatus.setText(
-          `无法载入 PDF：${(error as any)?.message || String(error)}`
+          `无法载入 PDF：${msg}`
         );
         loadingStatus.addClass("is-error");
       }

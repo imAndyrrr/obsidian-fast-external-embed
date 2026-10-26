@@ -100,7 +100,7 @@ var LocalFileServer = class {
   ensureStarted() {
     if (this.port !== null)
       return Promise.resolve(this.port);
-    if (this.startPromise)
+    if (this.startPromise !== null)
       return this.startPromise;
     this.startPromise = new Promise((resolve2, reject) => {
       const server = http.createServer((request, response) => {
@@ -230,7 +230,9 @@ var LocalFileServer = class {
       });
       stream.pipe(response);
     } catch (error) {
-      if ((error == null ? void 0 : error.code) === "ENOENT" || (error == null ? void 0 : error.code) === "ENOTDIR") {
+      const errRecord = typeof error === "object" && error !== null ? error : null;
+      const errCode = typeof (errRecord == null ? void 0 : errRecord.code) === "string" ? errRecord.code : "";
+      if (errCode === "ENOENT" || errCode === "ENOTDIR") {
         this.sendNotFound(response);
         return;
       }
@@ -239,7 +241,7 @@ var LocalFileServer = class {
         response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
         response.end("Unable to read local file");
       } else if (!response.destroyed) {
-        response.destroy(error);
+        response.destroy(error instanceof Error ? error : new Error(typeof error === "string" ? error : "Unknown error"));
       }
     }
   }
@@ -297,14 +299,14 @@ var IMAGE_EXTENSIONS = [
 ];
 var EmbedRenderer = class {
   constructor(getSetting, onEditSource) {
-    this.getSetting = getSetting;
-    this.onEditSource = onEditSource;
     this.blobCache = /* @__PURE__ */ new Map();
     this.maxCacheSize = 200 * 1024 * 1024;
     // 200MB 内存缓存上限
     this.currentCacheSize = 0;
     this.localFileServer = new LocalFileServer();
     this.pdfPreviewSessions = /* @__PURE__ */ new Set();
+    this.getSetting = getSetting;
+    this.onEditCallback = onEditSource || null;
   }
   /**
    * 解析嵌入目标文本
@@ -322,7 +324,7 @@ var EmbedRenderer = class {
     }
     const isHttp = /^https?:\/\//i.test(str);
     const isFileProtocol = /^file:\/\/\/?/i.test(str);
-    const isWinAbsolute = /^[a-zA-Z]:[\\\/]/.test(str);
+    const isWinAbsolute = /^[a-zA-Z]:[/\\]/.test(str);
     const isUnixAbsolute = str.startsWith("/") && !str.startsWith("//");
     if (!isHttp && !isFileProtocol && !isWinAbsolute && !isUnixAbsolute) {
       return null;
@@ -330,8 +332,8 @@ var EmbedRenderer = class {
     let cleanTarget = str;
     let hash = "";
     const params = {};
-    const hashParamMatch = str.match(/#([a-zA-Z0-9_\-]+=[^#]*)$/);
-    if (hashParamMatch) {
+    const hashParamMatch = str.match(/#([a-zA-Z0-9_-]+=[^#]*)$/);
+    if (hashParamMatch && typeof hashParamMatch.index === "number") {
       const idx = hashParamMatch.index;
       cleanTarget = str.substring(0, idx);
       hash = str.substring(idx + 1);
@@ -366,7 +368,7 @@ var EmbedRenderer = class {
     }
     try {
       cleanTarget = decodeURIComponent(cleanTarget);
-    } catch (_) {
+    } catch (e) {
     }
     if (!isHttp) {
       cleanTarget = path2.normalize(cleanTarget);
@@ -411,13 +413,16 @@ var EmbedRenderer = class {
    * 渲染外部资源到指定容器
    */
   async render(parsed, container) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d;
     container.empty();
     container.addClass("fast-external-embed-container");
-    const showHeader = (_a = this.getSetting("showHeader")) != null ? _a : true;
-    const defaultHeight = parsed.extension === ".pdf" ? this.getSetting("pdfDefaultHeight") || "75vh" : this.getSetting("iframeDefaultHeight") || "500px";
-    const customHeight = ((_b = parsed.dimensions) == null ? void 0 : _b.height) || parsed.params.height || defaultHeight;
-    const customWidth = ((_c = parsed.dimensions) == null ? void 0 : _c.width) || parsed.params.width || "100%";
+    const showHeaderVal = this.getSetting("showHeader");
+    const showHeader = typeof showHeaderVal === "boolean" ? showHeaderVal : true;
+    const pdfSetting = this.getSetting("pdfDefaultHeight");
+    const iframeSetting = this.getSetting("iframeDefaultHeight");
+    const defaultHeight = parsed.extension === ".pdf" ? typeof pdfSetting === "string" && pdfSetting ? pdfSetting : "75vh" : typeof iframeSetting === "string" && iframeSetting ? iframeSetting : "500px";
+    const customHeight = ((_a = parsed.dimensions) == null ? void 0 : _a.height) || parsed.params.height || defaultHeight;
+    const customWidth = ((_b = parsed.dimensions) == null ? void 0 : _b.width) || parsed.params.width || "100%";
     if (showHeader) {
       const header = container.createEl("div", { cls: "fast-external-embed-header" });
       const titleEl = header.createEl("div", { cls: "fast-external-embed-title" });
@@ -450,9 +455,10 @@ var EmbedRenderer = class {
         });
         reloadBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          const iframe = container.querySelector("iframe");
-          if (iframe)
-            iframe.src = iframe.src;
+          const iframeEl = container.querySelector("iframe");
+          if (targetUrl.length > 0) {
+            iframeEl == null ? void 0 : iframeEl.setAttribute("src", targetUrl);
+          }
         });
         const browserBtn = actions.createEl("button", {
           cls: "fast-external-embed-btn",
@@ -462,7 +468,8 @@ var EmbedRenderer = class {
           e.stopPropagation();
           window.open(parsed.cleanTarget, "_blank");
         });
-        if (this.onEditSource) {
+        if (this.onEditCallback !== null) {
+          const onEdit = this.onEditCallback;
           const editBtn = actions.createEl("button", {
             cls: "fast-external-embed-btn",
             text: "\u7F16\u8F91\u6E90\u7801"
@@ -470,47 +477,49 @@ var EmbedRenderer = class {
           editBtn.setAttribute("title", "\u5728\u5B9E\u65F6\u9884\u89C8\u4E2D\u4FEE\u6539\u6B64\u533A\u5757/\u94FE\u63A5");
           editBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            this.onEditSource(container);
+            onEdit(container);
           });
         }
       }
     }
+    let targetUrl = "";
     const body = container.createEl("div", { cls: "fast-external-embed-body" });
     try {
-      const playableUrl = await this.resolvePlayableUrl(parsed);
-      const fullUrl = parsed.hash ? `${playableUrl}#${parsed.hash}` : playableUrl;
+      const rawPlayableUrl = await this.resolvePlayableUrl(parsed);
+      const rawHash = parsed.hash;
+      targetUrl = rawHash.length > 0 ? `${rawPlayableUrl}#${rawHash}` : rawPlayableUrl;
       if (parsed.extension === ".pdf") {
         const pdfHost = body.createDiv({ cls: "fast-external-pdf-host" });
         pdfHost.style.height = customHeight;
         if (customWidth !== "100%")
           pdfHost.style.width = customWidth;
-        void this.showProgressivePdfViewer(parsed, playableUrl, pdfHost);
+        void this.showProgressivePdfViewer(parsed, rawPlayableUrl, pdfHost);
       } else if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"].includes(parsed.extension)) {
         const img = body.createEl("img", {
           cls: "fast-external-embed-img",
-          attr: { src: fullUrl },
+          attr: { src: targetUrl },
           title: parsed.alt || ""
         });
         img.setAttribute("data-fast-embed-processed", "true");
-        if ((_d = parsed.dimensions) == null ? void 0 : _d.width)
+        if ((_c = parsed.dimensions) == null ? void 0 : _c.width)
           img.style.width = parsed.dimensions.width;
       } else if ([".mp4", ".webm", ".mkv", ".mov"].includes(parsed.extension)) {
         const video = body.createEl("video", {
           cls: "fast-external-embed-media",
-          attr: { controls: "true", src: fullUrl }
+          attr: { controls: "true", src: targetUrl }
         });
-        if ((_e = parsed.dimensions) == null ? void 0 : _e.width)
+        if ((_d = parsed.dimensions) == null ? void 0 : _d.width)
           video.style.width = parsed.dimensions.width;
       } else if ([".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"].includes(parsed.extension)) {
         body.createEl("audio", {
           cls: "fast-external-embed-media",
-          attr: { controls: "true", src: fullUrl }
+          attr: { controls: "true", src: targetUrl }
         });
       } else if (parsed.isHttp) {
         const iframe = body.createEl("iframe", {
           cls: "fast-external-embed-iframe",
           attr: {
-            src: fullUrl,
+            src: targetUrl,
             frameborder: "0",
             allow: "autoplay; fullscreen; picture-in-picture",
             allowfullscreen: "true",
@@ -535,9 +544,10 @@ var EmbedRenderer = class {
         });
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : typeof err === "string" ? err : "\u672A\u77E5\u9519\u8BEF";
       body.createEl("div", {
         cls: "fast-external-embed-error",
-        text: `\u65E0\u6CD5\u52A0\u8F7D\u5916\u90E8\u8D44\u6E90: ${err.message || err}`
+        text: `\u65E0\u6CD5\u52A0\u8F7D\u5916\u90E8\u8D44\u6E90: ${errMsg}`
       });
     }
   }
@@ -586,9 +596,11 @@ var EmbedRenderer = class {
       }
       if (oldestKey) {
         const item = this.blobCache.get(oldestKey);
-        URL.revokeObjectURL(item.url);
-        this.currentCacheSize -= item.size;
-        this.blobCache.delete(oldestKey);
+        if (item) {
+          URL.revokeObjectURL(item.url);
+          this.currentCacheSize -= item.size;
+          this.blobCache.delete(oldestKey);
+        }
       } else {
         break;
       }
@@ -609,21 +621,31 @@ var EmbedRenderer = class {
     this.currentCacheSize = 0;
   }
   openInSystemDefault(filePath) {
+    var _a;
     try {
-      const electron = window.require("electron");
-      electron.shell.openPath(filePath).then((err) => {
-        if (err) {
-          new import_obsidian.Notice(`\u6253\u5F00\u5931\u8D25: ${err}`);
-        }
-      });
+      const extWindow = window;
+      const electron = extWindow.require ? extWindow.require("electron") : null;
+      if ((_a = electron == null ? void 0 : electron.shell) == null ? void 0 : _a.openPath) {
+        electron.shell.openPath(filePath).then((err) => {
+          if (err) {
+            new import_obsidian.Notice(`\u6253\u5F00\u5931\u8D25: ${err}`);
+          }
+        }).catch((err) => {
+          new import_obsidian.Notice(`\u6253\u5F00\u5931\u8D25: ${err instanceof Error ? err.message : typeof err === "string" ? err : "\u672A\u77E5\u9519\u8BEF"}`);
+        });
+      }
     } catch (e) {
       new import_obsidian.Notice("\u7CFB\u7EDF\u64CD\u4F5C\u4E0D\u53EF\u7528");
     }
   }
   showInExplorer(filePath) {
+    var _a;
     try {
-      const electron = window.require("electron");
-      electron.shell.showItemInFolder(filePath);
+      const extWindow = window;
+      const electron = extWindow.require ? extWindow.require("electron") : null;
+      if ((_a = electron == null ? void 0 : electron.shell) == null ? void 0 : _a.showItemInFolder) {
+        electron.shell.showItemInFolder(filePath);
+      }
     } catch (e) {
       new import_obsidian.Notice("\u5B9A\u4F4D\u5931\u8D25");
     }
@@ -705,10 +727,10 @@ var EmbedRenderer = class {
       cls: "fast-external-pdf-pages"
     });
     const cancelPage = (state) => {
-      var _a2, _b;
+      var _a2;
       try {
-        (_b = (_a2 = state.renderTask) == null ? void 0 : _a2.cancel) == null ? void 0 : _b.call(_a2);
-      } catch (_) {
+        (_a2 = state.renderTask) == null ? void 0 : _a2.cancel();
+      } catch (e) {
       }
       state.renderTask = null;
       state.loading = null;
@@ -724,7 +746,6 @@ var EmbedRenderer = class {
     };
     const session = {
       destroy: () => {
-        var _a2;
         if (destroyed)
           return;
         destroyed = true;
@@ -751,7 +772,9 @@ var EmbedRenderer = class {
         for (const state of pageStates.values()) {
           cancelPage(state);
         }
-        void ((_a2 = loadingTask == null ? void 0 : loadingTask.destroy) == null ? void 0 : _a2.call(loadingTask));
+        if (loadingTask == null ? void 0 : loadingTask.destroy) {
+          void loadingTask.destroy();
+        }
         documentProxy = null;
         this.pdfPreviewSessions.delete(session);
       }
@@ -839,13 +862,19 @@ var EmbedRenderer = class {
       }).slice(0, rendered.length - 8).forEach(clearPage);
     };
     const renderPage = (state) => {
-      if (destroyed || !documentProxy || state.loading || state.renderedZoom === zoom) {
-        return state.loading || Promise.resolve();
+      const currentLoading = state.loading;
+      if (currentLoading !== null) {
+        return currentLoading;
+      }
+      if (destroyed || documentProxy === null || state.renderedZoom === zoom) {
+        return Promise.resolve();
       }
       state.loading = (async () => {
         var _a2;
         clearPage(state);
         state.status.setText(`\u6B63\u5728\u8BFB\u53D6\u7B2C ${state.pageNumber} \u9875\u2026`);
+        if (documentProxy === null)
+          return;
         const page = await documentProxy.getPage(state.pageNumber);
         if (destroyed || !state.element.isConnected)
           return;
@@ -870,7 +899,6 @@ var EmbedRenderer = class {
           throw new Error("\u65E0\u6CD5\u521B\u5EFA PDF \u9875\u9762\u753B\u5E03");
         state.canvas = canvas;
         state.renderTask = page.render({
-          canvas,
           canvasContext,
           viewport: renderViewport,
           background: "rgb(255,255,255)"
@@ -885,7 +913,9 @@ var EmbedRenderer = class {
         (_a2 = page.cleanup) == null ? void 0 : _a2.call(page);
         evictDistantPages();
       })().catch((error) => {
-        if ((error == null ? void 0 : error.name) !== "RenderingCancelledException" && !destroyed) {
+        const errRecord = typeof error === "object" && error !== null ? error : null;
+        const errName = typeof (errRecord == null ? void 0 : errRecord.name) === "string" ? errRecord.name : "";
+        if (errName !== "RenderingCancelledException" && !destroyed) {
           console.warn(
             `Fast External Embed could not render PDF page ${state.pageNumber}:`,
             error
@@ -923,7 +953,7 @@ var EmbedRenderer = class {
         if (state.visible)
           void renderPage(state);
       }
-      requestAnimationFrame(() => goToPage(currentPage));
+      window.requestAnimationFrame(() => goToPage(currentPage));
     };
     previousButton.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -1081,8 +1111,9 @@ var EmbedRenderer = class {
     } catch (error) {
       if (!destroyed) {
         console.error("Fast External Embed PDF viewer error:", error);
+        const msg = error instanceof Error ? error.message : String(error);
         loadingStatus.setText(
-          `\u65E0\u6CD5\u8F7D\u5165 PDF\uFF1A${(error == null ? void 0 : error.message) || String(error)}`
+          `\u65E0\u6CD5\u8F7D\u5165 PDF\uFF1A${msg}`
         );
         loadingStatus.addClass("is-error");
       }
@@ -1129,7 +1160,7 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
       (key) => this.settings[key],
       (container) => this.focusSourceInLivePreview(container)
     );
-    this.registerMarkdownPostProcessor((element, context) => {
+    this.registerMarkdownPostProcessor((element) => {
       this.scanAndReplaceEmbeds(element);
       this.scanAndEnhanceExternalLinks(element);
     });
@@ -1162,15 +1193,17 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
       this.observer.disconnect();
       this.observer = null;
     }
-    if (this.scanTimer) {
-      clearTimeout(this.scanTimer);
+    if (this.scanTimer !== null) {
+      window.clearTimeout(this.scanTimer);
+      this.scanTimer = null;
     }
     if (this.renderer) {
       this.renderer.cleanup();
     }
   }
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const loaded = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
   }
   async saveSettings() {
     await this.saveData(this.settings);
@@ -1202,9 +1235,9 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
           break;
       }
       if (shouldScan) {
-        if (this.scanTimer)
-          clearTimeout(this.scanTimer);
-        this.scanTimer = setTimeout(() => {
+        if (this.scanTimer !== null)
+          window.clearTimeout(this.scanTimer);
+        this.scanTimer = window.setTimeout(() => {
           this.scanAndReplaceEmbeds(document.body);
           this.scanAndEnhanceExternalLinks(document.body);
         }, 50);
@@ -1214,7 +1247,7 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
       childList: true,
       subtree: true
     });
-    setTimeout(() => {
+    window.setTimeout(() => {
       this.scanAndReplaceEmbeds(document.body);
       this.scanAndEnhanceExternalLinks(document.body);
     }, 200);
@@ -1236,7 +1269,7 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
           if (parsedFromText) {
             embedEl.setAttribute("data-fast-embed-processed", "true");
             embedEl.classList.remove("mod-empty-attachment");
-            this.renderer.render(parsedFromText, embedEl);
+            void this.renderer.render(parsedFromText, embedEl);
             return;
           }
         }
@@ -1246,7 +1279,7 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
         if (parsed) {
           embedEl.setAttribute("data-fast-embed-processed", "true");
           embedEl.classList.remove("mod-empty-attachment");
-          this.renderer.render(parsed, embedEl);
+          void this.renderer.render(parsed, embedEl);
         }
       });
       const imgs = root.querySelectorAll("img:not([data-fast-embed-processed])");
@@ -1265,9 +1298,9 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
           const isHtmlPage = parsed.isHttp && !parsed.extension;
           if (isHtmlPage || nonImgMediaExts.includes(parsed.extension)) {
             img.setAttribute("data-fast-embed-processed", "true");
-            const container = document.createElement("div");
+            const container = createEl("div");
             img.replaceWith(container);
-            this.renderer.render(parsed, container);
+            void this.renderer.render(parsed, container);
           }
         }
       });
@@ -1351,7 +1384,7 @@ var FastExternalEmbedPlugin = class extends import_obsidian2.Plugin {
     try {
       const position = cm.posAtDOM(linkEl, 0);
       return cm.state.doc.lineAt(position).text || "";
-    } catch (_) {
+    } catch (e) {
       return "";
     }
   }
@@ -1393,6 +1426,30 @@ var FastExternalEmbedSettingTab = class extends import_obsidian2.PluginSettingTa
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
+  }
+  getSettingDefinitions() {
+    return [
+      {
+        id: "showHeader",
+        name: "\u663E\u793A\u9876\u90E8\u4FE1\u606F\u680F\u4E0E\u5FEB\u6377\u6309\u94AE",
+        description: "\u5728\u5D4C\u5165\u5185\u5BB9\u4E0A\u65B9\u663E\u793A\u6587\u4EF6\u540D/\u7F51\u5740\u3001\u5728\u9ED8\u8BA4\u5E94\u7528\u4E2D\u6253\u5F00\u3001\u5B9A\u4F4D\u6587\u4EF6\u6216\u5237\u65B0\u6309\u94AE\u3002"
+      },
+      {
+        id: "pdfDefaultHeight",
+        name: "PDF \u9ED8\u8BA4\u9AD8\u5EA6",
+        description: "\u5D4C\u5165 PDF \u65F6\u7684\u9ED8\u8BA4\u663E\u793A\u9AD8\u5EA6\uFF08\u4F8B\u5982 75vh, 600px\uFF09\u3002\u4E5F\u53EF\u4EE5\u5728\u8BED\u6CD5\u4E2D\u901A\u8FC7 #height=... \u5355\u72EC\u6307\u5B9A\u3002"
+      },
+      {
+        id: "iframeDefaultHeight",
+        name: "\u7F51\u9875/iframe \u9ED8\u8BA4\u9AD8\u5EA6",
+        description: "\u4F7F\u7528 ![](https://...) \u5D4C\u5165\u7F51\u9875\u65F6\u7684\u9ED8\u8BA4\u9AD8\u5EA6\uFF08\u4F8B\u5982 550px, 80vh\uFF09\u3002"
+      },
+      {
+        id: "enableLivePreview",
+        name: "\u542F\u7528\u5B9E\u65F6\u9884\u89C8\uFF08Live Preview\uFF09\u652F\u6301",
+        description: "\u5728\u7F16\u8F91\u6A21\u5F0F\u4E0B\uFF0C\u5F53\u5149\u6807\u79BB\u5F00\u5F53\u524D\u884C\u65F6\u81EA\u52A8\u5C06\u5D4C\u5165\u8BED\u6CD5\u6E32\u67D3\u4E3A\u5185\u5BB9\u89C6\u56FE\u3002\uFF08\u4FEE\u6539\u540E\u9700\u91CD\u542F\u6216\u91CD\u65B0\u52A0\u8F7D\u7B14\u8BB0\uFF09"
+      }
+    ];
   }
   display() {
     const { containerEl } = this;

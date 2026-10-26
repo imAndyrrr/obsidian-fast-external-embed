@@ -1,18 +1,11 @@
 import {
   App,
-  MarkdownPostProcessorContext,
   Plugin,
   PluginSettingTab,
   Setting,
 } from "obsidian";
 import { EmbedRenderer, IMAGE_EXTENSIONS } from "./renderer";
-
-interface FastExternalEmbedSettings {
-  showHeader: boolean;
-  pdfDefaultHeight: string;
-  iframeDefaultHeight: string;
-  enableLivePreview: boolean;
-}
+import type { FastExternalEmbedSettings, CodeMirrorEditorHost } from "./types";
 
 const DEFAULT_SETTINGS: FastExternalEmbedSettings = {
   showHeader: true,
@@ -25,18 +18,18 @@ export default class FastExternalEmbedPlugin extends Plugin {
   settings: FastExternalEmbedSettings;
   renderer: EmbedRenderer;
   private observer: MutationObserver | null = null;
-  private scanTimer: any = null;
+  private scanTimer: number | null = null;
 
   async onload() {
     await this.loadSettings();
 
     this.renderer = new EmbedRenderer(
-      (key: string) => (this.settings as any)[key],
+      (key: keyof FastExternalEmbedSettings) => this.settings[key],
       (container: HTMLElement) => this.focusSourceInLivePreview(container)
     );
 
     // 1. 注册 Reading View（阅读模式）后处理器
-    this.registerMarkdownPostProcessor((element: HTMLElement, context: MarkdownPostProcessorContext) => {
+    this.registerMarkdownPostProcessor((element: HTMLElement) => {
       this.scanAndReplaceEmbeds(element);
       this.scanAndEnhanceExternalLinks(element);
     });
@@ -76,8 +69,9 @@ export default class FastExternalEmbedPlugin extends Plugin {
       this.observer.disconnect();
       this.observer = null;
     }
-    if (this.scanTimer) {
-      clearTimeout(this.scanTimer);
+    if (this.scanTimer !== null) {
+      window.clearTimeout(this.scanTimer);
+      this.scanTimer = null;
     }
     if (this.renderer) {
       this.renderer.cleanup();
@@ -85,7 +79,8 @@ export default class FastExternalEmbedPlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const loaded = (await this.loadData()) as Partial<FastExternalEmbedSettings> | null;
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
   }
 
   async saveSettings() {
@@ -122,8 +117,8 @@ export default class FastExternalEmbedPlugin extends Plugin {
       }
 
       if (shouldScan) {
-        if (this.scanTimer) clearTimeout(this.scanTimer);
-        this.scanTimer = setTimeout(() => {
+        if (this.scanTimer !== null) window.clearTimeout(this.scanTimer);
+        this.scanTimer = window.setTimeout(() => {
         this.scanAndReplaceEmbeds(document.body);
         this.scanAndEnhanceExternalLinks(document.body);
       }, 50);
@@ -136,7 +131,7 @@ export default class FastExternalEmbedPlugin extends Plugin {
     });
 
     // 立即对当前界面执行一次扫描
-    setTimeout(() => {
+    window.setTimeout(() => {
       this.scanAndReplaceEmbeds(document.body);
       this.scanAndEnhanceExternalLinks(document.body);
     }, 200);
@@ -164,7 +159,7 @@ export default class FastExternalEmbedPlugin extends Plugin {
           embedEl.setAttribute("data-fast-embed-processed", "true");
           // 移除 mod-empty-attachment 样式避免原生的空附件红框干扰
           embedEl.classList.remove("mod-empty-attachment");
-          this.renderer.render(parsedFromText, embedEl);
+          void this.renderer.render(parsedFromText, embedEl);
           return;
         }
       }
@@ -175,7 +170,7 @@ export default class FastExternalEmbedPlugin extends Plugin {
       if (parsed) {
         embedEl.setAttribute("data-fast-embed-processed", "true");
         embedEl.classList.remove("mod-empty-attachment");
-        this.renderer.render(parsed, embedEl);
+        void this.renderer.render(parsed, embedEl);
       }
     });
 
@@ -200,9 +195,9 @@ export default class FastExternalEmbedPlugin extends Plugin {
         const isHtmlPage = parsed.isHttp && !parsed.extension;
         if (isHtmlPage || nonImgMediaExts.includes(parsed.extension)) {
           img.setAttribute("data-fast-embed-processed", "true");
-          const container = document.createElement("div");
+          const container = createEl("div");
           img.replaceWith(container);
-          this.renderer.render(parsed, container);
+          void this.renderer.render(parsed, container);
         }
       }
     });
@@ -301,14 +296,14 @@ export default class FastExternalEmbedPlugin extends Plugin {
   private getSourceLineFromLivePreview(linkEl: HTMLElement): string {
     if (!linkEl.closest(".cm-editor")) return "";
 
-    const editor = this.app.workspace.activeEditor?.editor as any;
+    const editor = this.app.workspace.activeEditor?.editor as unknown as CodeMirrorEditorHost | undefined;
     const cm = editor?.cm;
     if (!cm || typeof cm.posAtDOM !== "function") return "";
 
     try {
       const position = cm.posAtDOM(linkEl, 0);
       return cm.state.doc.lineAt(position).text || "";
-    } catch (_) {
+    } catch {
       return "";
     }
   }
@@ -328,7 +323,7 @@ export default class FastExternalEmbedPlugin extends Plugin {
    * 在实时预览中将光标定位至对应嵌入块的位置，从而展开 Markdown 源码供用户修改。
    */
   private focusSourceInLivePreview(containerEl: HTMLElement) {
-    const editor = this.app.workspace.activeEditor?.editor as any;
+    const editor = this.app.workspace.activeEditor?.editor as unknown as CodeMirrorEditorHost | undefined;
     const cm = editor?.cm;
     if (!cm || typeof cm.posAtDOM !== "function") return;
 
@@ -354,6 +349,31 @@ class FastExternalEmbedSettingTab extends PluginSettingTab {
   constructor(app: App, plugin: FastExternalEmbedPlugin) {
     super(app, plugin);
     this.plugin = plugin;
+  }
+
+  getSettingDefinitions() {
+    return [
+      {
+        id: "showHeader",
+        name: "显示顶部信息栏与快捷按钮",
+        description: "在嵌入内容上方显示文件名/网址、在默认应用中打开、定位文件或刷新按钮。",
+      },
+      {
+        id: "pdfDefaultHeight",
+        name: "PDF 默认高度",
+        description: "嵌入 PDF 时的默认显示高度（例如 75vh, 600px）。也可以在语法中通过 #height=... 单独指定。",
+      },
+      {
+        id: "iframeDefaultHeight",
+        name: "网页/iframe 默认高度",
+        description: "使用 ![](https://...) 嵌入网页时的默认高度（例如 550px, 80vh）。",
+      },
+      {
+        id: "enableLivePreview",
+        name: "启用实时预览（Live Preview）支持",
+        description: "在编辑模式下，当光标离开当前行时自动将嵌入语法渲染为内容视图。（修改后需重启或重新加载笔记）",
+      },
+    ];
   }
 
   display(): void {
