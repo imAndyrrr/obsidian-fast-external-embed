@@ -467,10 +467,17 @@ export class EmbedRenderer {
     let disconnectTimer: number | null = null;
     let resizeTimer: number | null = null;
     let scrollFrame: number | null = null;
-    let lastMeasuredWidth = 0;
+    let lastAppliedWidth = 0;
+    let hasMeasuredVisibleWidth = false;
     let zoom = 1;
     let baseAspectRatio = 1.414;
     let currentPage = 1;
+
+    interface ScrollAnchor {
+      pageNumber: number;
+      progressInPage: number;
+      gapOffset: number | null;
+    }
 
     interface PageState {
       pageNumber: number;
@@ -616,8 +623,16 @@ export class EmbedRenderer {
       hostObserver = null;
     };
 
-    const availablePageWidth = () =>
-      Math.max(scrollContainer.clientWidth - 32, 320);
+    const isContainerVisible = (): boolean =>
+      scrollContainer.clientWidth > 0 && scrollContainer.clientHeight > 0;
+
+    const availablePageWidth = (): number => {
+      const measured =
+        scrollContainer.clientWidth > 0
+          ? scrollContainer.clientWidth
+          : lastAppliedWidth;
+      return Math.max(measured - 32, 320);
+    };
 
     const updatePlaceholderSize = (state: PageState) => {
       const width = availablePageWidth() * zoom;
@@ -642,8 +657,9 @@ export class EmbedRenderer {
     };
 
     const updateCurrentPageFromScroll = () => {
-      scrollFrame = null;
-      if (!documentProxy || pageStates.size === 0) return;
+      if (!documentProxy || pageStates.size === 0 || !isContainerVisible()) {
+        return;
+      }
 
       const readingLine =
         scrollContainer.scrollTop + scrollContainer.clientHeight * 0.3;
@@ -661,9 +677,64 @@ export class EmbedRenderer {
       updateCurrentPage(closestPage);
     };
 
+    const captureScrollAnchor = (): ScrollAnchor | null => {
+      if (!documentProxy || pageStates.size === 0 || !isContainerVisible()) {
+        return null;
+      }
+
+      const scrollTop = scrollContainer.scrollTop;
+      let anchorState: PageState | null = null;
+      let closestDistance = Number.POSITIVE_INFINITY;
+
+      for (const state of pageStates.values()) {
+        const top = state.element.offsetTop;
+        const bottom = top + state.element.offsetHeight;
+        if (bottom > scrollTop) {
+          anchorState = state;
+          break;
+        }
+        const distance = Math.abs(bottom - scrollTop);
+        if (distance < closestDistance) {
+          closestDistance = distance;
+          anchorState = state;
+        }
+      }
+
+      if (!anchorState) return null;
+      const top = anchorState.element.offsetTop;
+      if (scrollTop < top) {
+        return {
+          pageNumber: anchorState.pageNumber,
+          progressInPage: 0,
+          gapOffset: scrollTop - top,
+        };
+      }
+      const height = Math.max(anchorState.element.offsetHeight, 1);
+      return {
+        pageNumber: anchorState.pageNumber,
+        progressInPage: (scrollTop - top) / height,
+        gapOffset: null,
+      };
+    };
+
+    const restoreScrollAnchor = (anchor: ScrollAnchor) => {
+      const state = pageStates.get(anchor.pageNumber);
+      if (!state) return;
+      const targetTop =
+        anchor.gapOffset !== null
+          ? state.element.offsetTop + anchor.gapOffset
+          : state.element.offsetTop +
+            anchor.progressInPage * state.element.offsetHeight;
+      scrollContainer.scrollTop = Math.max(targetTop, 0);
+      updateCurrentPageFromScroll();
+    };
+
     scrollContainer.addEventListener("scroll", () => {
       if (scrollFrame !== null) return;
-      scrollFrame = window.requestAnimationFrame(updateCurrentPageFromScroll);
+      scrollFrame = window.requestAnimationFrame(() => {
+        scrollFrame = null;
+        updateCurrentPageFromScroll();
+      });
     });
 
     const evictDistantPages = () => {
@@ -691,22 +762,45 @@ export class EmbedRenderer {
       if (
         destroyed ||
         documentProxy === null ||
+        !isContainerVisible() ||
         state.renderedZoom === zoom
       ) {
         return Promise.resolve();
       }
 
-      state.loading = (async () => {
-        clearPage(state);
-        state.status.setText(`正在读取第 ${state.pageNumber} 页…`);
+      clearPage(state);
+      state.status.setText(`正在读取第 ${state.pageNumber} 页…`);
 
+      let renderPromise: Promise<void> | null = null;
+      renderPromise = (async () => {
         if (documentProxy === null) return;
         const page = await documentProxy.getPage(state.pageNumber);
-        if (destroyed || !state.element.isConnected) return;
+        if (
+          destroyed ||
+          !state.element.isConnected ||
+          state.loading !== renderPromise
+        ) {
+          page.cleanup?.();
+          return;
+        }
+        if (!isContainerVisible()) {
+          page.cleanup?.();
+          state.status.setText(`第 ${state.pageNumber} 页`);
+          return;
+        }
 
+        const prevHeight = state.element.offsetHeight;
+        const prevBottom = state.element.offsetTop + prevHeight;
         const baseViewport = page.getViewport({ scale: 1 });
         state.aspectRatio = baseViewport.height / baseViewport.width;
         updatePlaceholderSize(state);
+        const heightDelta = state.element.offsetHeight - prevHeight;
+        if (heightDelta !== 0 && prevBottom <= scrollContainer.scrollTop) {
+          scrollContainer.scrollTop = Math.max(
+            scrollContainer.scrollTop + heightDelta,
+            0
+          );
+        }
 
         const cssWidth = availablePageWidth() * zoom;
         const cssScale = cssWidth / baseViewport.width;
@@ -733,7 +827,14 @@ export class EmbedRenderer {
           background: "rgb(255,255,255)",
         });
         await state.renderTask.promise;
-        if (destroyed || state.canvas !== canvas) return;
+        if (
+          destroyed ||
+          state.canvas !== canvas ||
+          state.loading !== renderPromise
+        ) {
+          page.cleanup?.();
+          return;
+        }
 
         state.renderedZoom = zoom;
         state.status.addClass("is-hidden");
@@ -745,7 +846,11 @@ export class EmbedRenderer {
         .catch((error: unknown) => {
           const errRecord = typeof error === "object" && error !== null ? (error as Record<string, unknown>) : null;
           const errName = typeof errRecord?.name === "string" ? errRecord.name : "";
-          if (errName !== "RenderingCancelledException" && !destroyed) {
+          if (
+            errName !== "RenderingCancelledException" &&
+            !destroyed &&
+            state.loading === renderPromise
+          ) {
             console.warn(
               `Fast External Embed could not render PDF page ${state.pageNumber}:`,
               error
@@ -754,10 +859,13 @@ export class EmbedRenderer {
           }
         })
         .finally(() => {
-          state.loading = null;
+          if (state.loading === renderPromise) {
+            state.loading = null;
+          }
         });
 
-      return state.loading;
+      state.loading = renderPromise;
+      return renderPromise;
     };
 
     const goToPage = (pageNumber: number) => {
@@ -773,17 +881,37 @@ export class EmbedRenderer {
       void renderPage(state);
     };
 
-    const setZoom = (nextZoom: number) => {
-      const bounded = Math.min(Math.max(nextZoom, 0.5), 2.5);
-      if (Math.abs(bounded - zoom) < 0.001) return;
-      zoom = bounded;
-      zoomLabel.setText(`${Math.round(zoom * 100)}%`);
+    const syncLayoutForCurrentWidth = (anchor: ScrollAnchor | null) => {
+      if (destroyed || !isContainerVisible()) return;
+      lastAppliedWidth = scrollContainer.clientWidth;
       for (const state of pageStates.values()) clearPage(state);
       updateAllPlaceholderSizes();
+      if (anchor) {
+        restoreScrollAnchor(anchor);
+        const anchorState = pageStates.get(anchor.pageNumber);
+        if (anchorState) void renderPage(anchorState);
+      } else {
+        const targetState = pageStates.get(currentPage);
+        if (targetState) {
+          scrollContainer.scrollTop = Math.max(
+            targetState.element.offsetTop - 8,
+            0
+          );
+          void renderPage(targetState);
+        }
+      }
       for (const state of pageStates.values()) {
         if (state.visible) void renderPage(state);
       }
-      window.requestAnimationFrame(() => goToPage(currentPage));
+    };
+
+    const setZoom = (nextZoom: number) => {
+      const bounded = Math.min(Math.max(nextZoom, 0.5), 2.5);
+      if (Math.abs(bounded - zoom) < 0.001) return;
+      const anchor = captureScrollAnchor();
+      zoom = bounded;
+      zoomLabel.setText(`${Math.round(zoom * 100)}%`);
+      syncLayoutForCurrentWidth(anchor);
     };
 
     previousButton.addEventListener("click", (event) => {
@@ -892,6 +1020,7 @@ export class EmbedRenderer {
 
       pageObserver = new IntersectionObserver(
         (entries) => {
+          if (destroyed || !isContainerVisible()) return;
           for (const entry of entries) {
             const pageNumber = Number.parseInt(
               (entry.target as HTMLElement).dataset.pageNumber || "",
@@ -919,25 +1048,53 @@ export class EmbedRenderer {
 
       resizeObserver = new ResizeObserver(() => {
         if (destroyed) return;
+        if (!isContainerVisible()) {
+          if (resizeTimer !== null) {
+            window.clearTimeout(resizeTimer);
+            resizeTimer = null;
+          }
+          return;
+        }
+
         const measuredWidth = scrollContainer.clientWidth;
-        if (Math.abs(measuredWidth - lastMeasuredWidth) < 8) return;
-        lastMeasuredWidth = measuredWidth;
+        if (!hasMeasuredVisibleWidth) {
+          hasMeasuredVisibleWidth = true;
+          if (resizeTimer !== null) {
+            window.clearTimeout(resizeTimer);
+            resizeTimer = null;
+          }
+          syncLayoutForCurrentWidth(null);
+          return;
+        }
+
+        if (Math.abs(measuredWidth - lastAppliedWidth) < 8) {
+          if (resizeTimer !== null) {
+            window.clearTimeout(resizeTimer);
+            resizeTimer = null;
+          }
+          return;
+        }
+
         if (resizeTimer !== null) window.clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(() => {
           resizeTimer = null;
-          for (const state of pageStates.values()) clearPage(state);
-          updateAllPlaceholderSizes();
-          for (const state of pageStates.values()) {
-            if (state.visible) void renderPage(state);
+          if (destroyed || !isContainerVisible()) return;
+          if (Math.abs(scrollContainer.clientWidth - lastAppliedWidth) < 8) {
+            return;
           }
+          const anchor = captureScrollAnchor();
+          syncLayoutForCurrentWidth(anchor);
         }, 180);
       });
-      lastMeasuredWidth = scrollContainer.clientWidth;
+      hasMeasuredVisibleWidth = isContainerVisible();
+      lastAppliedWidth = hasMeasuredVisibleWidth
+        ? scrollContainer.clientWidth
+        : 0;
       resizeObserver.observe(scrollContainer);
 
       updateCurrentPage(initialPage);
       const initialState = pageStates.get(initialPage);
-      if (initialState) {
+      if (initialState && isContainerVisible()) {
         scrollContainer.scrollTop = Math.max(initialState.element.offsetTop - 8, 0);
         initialState.visible = true;
         await renderPage(initialState);

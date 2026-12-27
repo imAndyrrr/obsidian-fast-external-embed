@@ -197,6 +197,7 @@ span.fast-external-file-link:hover {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   background: var(--background-secondary);
 }
@@ -232,7 +233,6 @@ span.fast-external-file-link:hover {
   position: relative;
   flex: 0 0 auto;
   max-width: none;
-  transition: width 0.12s ease, min-height 0.12s ease;
 }
 
 .fast-external-pdf-page-surface {
