@@ -34,6 +34,7 @@ export class EmbedRenderer {
   private currentCacheSize: number = 0;
   private localFileServer = new LocalFileServer();
   private pdfPreviewSessions = new Set<{ destroy: () => void }>();
+  private outerScrollerGuards = new Map<HTMLElement, () => void>();
 
   private getSetting: (key: keyof FastExternalEmbedSettings) => FastExternalEmbedSettings[keyof FastExternalEmbedSettings];
   private onEditCallback: ((container: HTMLElement) => void) | null;
@@ -184,10 +185,17 @@ export class EmbedRenderer {
 
     const customHeight: string = parsed.dimensions?.height || parsed.params.height || defaultHeight;
     const customWidth: string = parsed.dimensions?.width || parsed.params.width || "100%";
+    const isInLivePreview = container.closest(".cm-editor") !== null;
+    if (isInLivePreview && parsed.extension === ".pdf") {
+      this.ensureOuterScrollerGuard(container);
+    }
 
     // 创建顶部信息栏（可开关）
     if (showHeader) {
       const header = container.createEl("div", { cls: "fast-external-embed-header" });
+      if (isInLivePreview && parsed.extension === ".pdf") {
+        this.isolateLivePreviewPointerEvents(header);
+      }
       const titleEl = header.createEl("div", { cls: "fast-external-embed-title" });
 
       const iconEl = titleEl.createEl("span");
@@ -259,6 +267,12 @@ export class EmbedRenderer {
 
     let targetUrl = "";
     const body = container.createEl("div", { cls: "fast-external-embed-body" });
+    if (parsed.extension === ".pdf") {
+      body.style.minHeight = customHeight;
+      if (isInLivePreview) {
+        this.isolateLivePreviewPointerEvents(body);
+      }
+    }
 
     try {
       const rawPlayableUrl: string = await this.resolvePlayableUrl(parsed);
@@ -406,11 +420,194 @@ export class EmbedRenderer {
       session.destroy();
     }
     this.pdfPreviewSessions.clear();
+    for (const dispose of this.outerScrollerGuards.values()) {
+      dispose();
+    }
+    this.outerScrollerGuards.clear();
     for (const item of this.blobCache.values()) {
       URL.revokeObjectURL(item.url);
     }
     this.blobCache.clear();
     this.currentCacheSize = 0;
+  }
+
+  /**
+   * 阻止 PDF 嵌入容器内的鼠标按下与点击事件冒泡到 CodeMirror 6 的 .cm-content，
+   * 避免点击 PDF 或拖动滚动条时被 Obsidian 的 Live Preview 选中 ![[...]] 并弹出输入法。
+   * 注意不调用 preventDefault()，保留原生滚动条拖动、按钮点击和页码输入能力。
+   */
+  private isolateLivePreviewPointerEvents(el: HTMLElement) {
+    const stopBubble = (event: Event) => {
+      event.stopPropagation();
+    };
+    el.addEventListener("mousedown", stopBubble);
+    el.addEventListener("pointerdown", stopBubble);
+    el.addEventListener("click", stopBubble);
+  }
+
+  /**
+   * 防护 Obsidian Live Preview 中含超高 PDF 嵌入块（75vh）的笔记在切回标签页时，
+   * 因 CodeMirror 6 块级小部件估算高度与实际 DOM 高度差触发 scrollSnapshot / measure
+   * 将外层 .cm-scroller 强行向下拉到底部的问题。
+   */
+  private ensureOuterScrollerGuard(embedContainer: HTMLElement) {
+    const cmScroller = embedContainer.closest<HTMLElement>(".cm-scroller");
+    if (!cmScroller || this.outerScrollerGuards.has(cmScroller)) return;
+
+    const readCursorHead = (): number | null => {
+      const contentEl = cmScroller.querySelector<HTMLElement>(".cm-content");
+      if (!contentEl) return null;
+      const cmViewHost = contentEl as unknown as {
+        cmView?: {
+          view?: {
+            state?: {
+              selection?: {
+                main?: { head?: unknown };
+              };
+            };
+          };
+        };
+      };
+      const head = cmViewHost.cmView?.view?.state?.selection?.main?.head;
+      return typeof head === "number" ? head : null;
+    };
+
+    const isVisible = (): boolean =>
+      cmScroller.clientWidth > 0 && cmScroller.clientHeight > 0;
+
+    let lastVisibleScrollTop = isVisible() ? cmScroller.scrollTop : 0;
+    let lastVisibleCursorHead = isVisible() ? readCursorHead() : null;
+    let wasHidden = !isVisible();
+    let guardUntil = 0;
+    let guardTargetScrollTop = lastVisibleScrollTop;
+    let guardExpectedCursorHead = lastVisibleCursorHead;
+    let guardTimer: number | null = null;
+    let settleFrame: number | null = null;
+
+    const cancelGuard = () => {
+      guardUntil = 0;
+      if (guardTimer !== null) {
+        window.clearTimeout(guardTimer);
+        guardTimer = null;
+      }
+      if (settleFrame !== null) {
+        window.cancelAnimationFrame(settleFrame);
+        settleFrame = null;
+      }
+    };
+
+    const restoreIfSpuriousJump = () => {
+      if (Date.now() > guardUntil) {
+        cancelGuard();
+        return;
+      }
+      if (!isVisible()) return;
+      if (!cmScroller.querySelector(".fast-external-pdf-host")) {
+        cancelGuard();
+        return;
+      }
+      const currentHead = readCursorHead();
+      if (
+        guardExpectedCursorHead !== null &&
+        currentHead !== null &&
+        currentHead !== guardExpectedCursorHead
+      ) {
+        // 光标主动跳到了别的文档位置（如大纲跳转、搜索定位、双向链接锚点），不拦截
+        cancelGuard();
+        lastVisibleScrollTop = cmScroller.scrollTop;
+        lastVisibleCursorHead = currentHead;
+        return;
+      }
+      if (Math.abs(cmScroller.scrollTop - guardTargetScrollTop) > 20) {
+        cmScroller.scrollTop = guardTargetScrollTop;
+      }
+    };
+
+    const beginRevealGuard = () => {
+      wasHidden = false;
+      if (!cmScroller.querySelector(".fast-external-pdf-host")) return;
+      guardTargetScrollTop = lastVisibleScrollTop;
+      guardExpectedCursorHead = lastVisibleCursorHead;
+      guardUntil = Date.now() + 320;
+      if (guardTimer !== null) window.clearTimeout(guardTimer);
+      guardTimer = window.setTimeout(() => {
+        guardTimer = null;
+        cancelGuard();
+        if (isVisible()) {
+          lastVisibleScrollTop = cmScroller.scrollTop;
+          lastVisibleCursorHead = readCursorHead();
+        }
+      }, 340);
+
+      restoreIfSpuriousJump();
+      if (settleFrame !== null) window.cancelAnimationFrame(settleFrame);
+      settleFrame = window.requestAnimationFrame(() => {
+        settleFrame = null;
+        restoreIfSpuriousJump();
+      });
+    };
+
+    const onUserInput = () => {
+      if (guardUntil > 0) {
+        cancelGuard();
+      }
+      if (isVisible()) {
+        wasHidden = false;
+        lastVisibleScrollTop = cmScroller.scrollTop;
+        lastVisibleCursorHead = readCursorHead();
+      }
+    };
+
+    const onScroll = () => {
+      if (!isVisible()) return;
+      if (wasHidden) {
+        beginRevealGuard();
+        return;
+      }
+      if (guardUntil > 0) {
+        restoreIfSpuriousJump();
+        return;
+      }
+      lastVisibleScrollTop = cmScroller.scrollTop;
+      lastVisibleCursorHead = readCursorHead();
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (!cmScroller.isConnected) {
+        dispose();
+        return;
+      }
+      if (!isVisible()) {
+        if (!wasHidden) {
+          lastVisibleCursorHead = readCursorHead();
+        }
+        wasHidden = true;
+        cancelGuard();
+        return;
+      }
+      if (wasHidden) {
+        beginRevealGuard();
+      }
+    });
+
+    const dispose = () => {
+      cancelGuard();
+      resizeObserver.disconnect();
+      cmScroller.removeEventListener("scroll", onScroll);
+      cmScroller.removeEventListener("wheel", onUserInput, true);
+      cmScroller.removeEventListener("pointerdown", onUserInput, true);
+      cmScroller.removeEventListener("keydown", onUserInput, true);
+      cmScroller.removeEventListener("touchstart", onUserInput, true);
+      this.outerScrollerGuards.delete(cmScroller);
+    };
+
+    cmScroller.addEventListener("scroll", onScroll, { passive: true });
+    cmScroller.addEventListener("wheel", onUserInput, { capture: true, passive: true });
+    cmScroller.addEventListener("pointerdown", onUserInput, { capture: true, passive: true });
+    cmScroller.addEventListener("keydown", onUserInput, { capture: true, passive: true });
+    cmScroller.addEventListener("touchstart", onUserInput, { capture: true, passive: true });
+    resizeObserver.observe(cmScroller);
+    this.outerScrollerGuards.set(cmScroller, dispose);
   }
 
   public openInSystemDefault(filePath: string) {
